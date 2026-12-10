@@ -1,0 +1,6 @@
+/target
+/fishez.exe
+/fishez.ini
+/fishez_state.txt
+/fishez_diag.txt
+*.pdb
