@@ -9,6 +9,7 @@ mod win32;
 
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dxgi::DxgiPresenter;
 use render::{create_fish_tray_icon, Renderer};
@@ -75,6 +76,9 @@ struct AppState {
     last_qpc: i64,
     qpc_freq: f64,
 }
+
+static PAD_DRAGGING: AtomicBool = AtomicBool::new(false);
+static PAD_HOOK_OWNED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
@@ -602,6 +606,8 @@ fn switch_display_mode_outer(target: DisplayMode) {
         let Ok(mut borrow) = cell.try_borrow_mut() else { return None };
         let st = borrow.as_mut()?;
         st.world.mag_pad.dragging = false;
+        PAD_DRAGGING.store(false, Ordering::SeqCst);
+        PAD_HOOK_OWNED.store(false, Ordering::SeqCst);
         Some((st.hwnd, st.display_mode, st.workerw_mode))
     });
     let Some((hwnd, cur_mode, workerw_mode)) = info else { return };
@@ -792,10 +798,41 @@ fn sync_display_bounds_outer() {
 
 /// Low-level mouse hook: cleanly swallows clicks ONLY while grabbing/dragging the magnetic cleaning pad
 /// so scrubbing the aquarium glass NEVER selects desktop icons, drags shortcuts, or opens context menus!
+/// Uses lock-free atomics so WM_LBUTTONUP can NEVER be missed even if a frame is mid-render!
 unsafe extern "system" fn mouse_ll_proc(n_code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if n_code >= 0 && lparam != 0 {
         let msg = wparam as u32;
         let info = &*(lparam as *const MSLLHOOKSTRUCT);
+
+        // Lock-free release FIRST: guarantees releasing mouse/touch ALWAYS lets go of the cleaner!
+        if msg == WM_LBUTTONUP {
+            let was_dragging = PAD_DRAGGING.swap(false, Ordering::SeqCst);
+            let was_hook_owned = PAD_HOOK_OWNED.swap(false, Ordering::SeqCst);
+            if was_dragging {
+                APP.with(|cell| {
+                    if let Ok(mut borrow) = cell.try_borrow_mut() {
+                        if let Some(st) = borrow.as_mut() {
+                            st.world.mag_pad.dragging = false;
+                            st.prev_lbutton = false;
+                            st.world.save_state();
+                        }
+                    }
+                });
+                if was_hook_owned {
+                    return 1;
+                }
+            }
+            return CallNextHookEx(null_mut(), n_code, wparam, lparam);
+        }
+
+        // Lock-free block of accidental right/middle clicks while dragging the magnetic pad!
+        if matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP) {
+            if PAD_DRAGGING.load(Ordering::SeqCst) {
+                return 1;
+            }
+            return CallNextHookEx(null_mut(), n_code, wparam, lparam);
+        }
+
         let mut swallow = false;
         APP.with(|cell| {
             let Ok(mut borrow) = cell.try_borrow_mut() else { return };
@@ -819,6 +856,8 @@ unsafe extern "system" fn mouse_ll_proc(n_code: i32, wparam: WPARAM, lparam: LPA
                 WM_LBUTTONDOWN => {
                     if active_surface && st.world.is_point_on_pad(mx, my) {
                         st.world.mag_pad.dragging = true;
+                        PAD_DRAGGING.store(true, Ordering::SeqCst);
+                        PAD_HOOK_OWNED.store(true, Ordering::SeqCst);
                         st.world.mag_pad.grab_ox = st.world.mag_pad.x - mx;
                         st.world.mag_pad.grab_oy = st.world.mag_pad.y - my;
                         st.world.scrub_algae_at(st.world.mag_pad.x, st.world.mag_pad.y);
@@ -827,28 +866,12 @@ unsafe extern "system" fn mouse_ll_proc(n_code: i32, wparam: WPARAM, lparam: LPA
                     }
                 }
                 WM_MOUSEMOVE => {
-                    if st.world.mag_pad.dragging {
+                    if PAD_DRAGGING.load(Ordering::SeqCst) && st.world.mag_pad.dragging {
                         let nx = (mx + st.world.mag_pad.grab_ox).clamp(32.0, st.world.width - 32.0);
                         let ny = (my + st.world.mag_pad.grab_oy).clamp(48.0, st.world.height - 50.0);
                         st.world.mag_pad.x = nx;
                         st.world.mag_pad.y = ny;
                         st.world.scrub_algae_at(nx, ny);
-                        // Do NOT swallow WM_MOUSEMOVE so the cursor glides smoothly;
-                        // because WM_LBUTTONDOWN was swallowed, Explorer never starts a selection box!
-                    }
-                }
-                WM_LBUTTONUP => {
-                    if st.world.mag_pad.dragging {
-                        st.world.mag_pad.dragging = false;
-                        st.prev_lbutton = false;
-                        st.world.save_state();
-                        swallow = true;
-                    }
-                }
-                WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP => {
-                    // Block accidental right/middle clicks while dragging the magnetic pad!
-                    if st.world.mag_pad.dragging {
-                        swallow = true;
                     }
                 }
                 _ => {}
@@ -947,20 +970,25 @@ fn step_and_render() {
                 };
 
                 if st.world.mag_pad.dragging {
-                    // When WH_MOUSE_LL swallows WM_LBUTTONDOWN, GetAsyncKeyState stays 0 —
-                    // so keep dragging smoothly until mouse_ll_proc receives WM_LBUTTONUP!
-                    let nx = (m.0 + st.world.mag_pad.grab_ox).clamp(32.0, st.world.width - 32.0);
-                    let ny = (m.1 + st.world.mag_pad.grab_oy).clamp(48.0, st.world.height - 50.0);
-                    st.world.mag_pad.x = nx;
-                    st.world.mag_pad.y = ny;
-                    st.world.scrub_algae_at(nx, ny);
-                    if st.mouse_hook.is_null() && !ldown {
+                    let still_dragging = PAD_DRAGGING.load(Ordering::SeqCst);
+                    let hook_owned = PAD_HOOK_OWNED.load(Ordering::SeqCst);
+                    if !still_dragging || !on_desk || (!hook_owned && !ldown) {
                         st.world.mag_pad.dragging = false;
+                        PAD_DRAGGING.store(false, Ordering::SeqCst);
+                        PAD_HOOK_OWNED.store(false, Ordering::SeqCst);
                         st.world.save_state();
+                    } else {
+                        let nx = (m.0 + st.world.mag_pad.grab_ox).clamp(32.0, st.world.width - 32.0);
+                        let ny = (m.1 + st.world.mag_pad.grab_oy).clamp(48.0, st.world.height - 50.0);
+                        st.world.mag_pad.x = nx;
+                        st.world.mag_pad.y = ny;
+                        st.world.scrub_algae_at(nx, ny);
                     }
                 } else if ldown && !st.prev_lbutton && on_desk {
                     if st.world.is_point_on_pad(m.0, m.1) {
                         st.world.mag_pad.dragging = true;
+                        PAD_DRAGGING.store(true, Ordering::SeqCst);
+                        PAD_HOOK_OWNED.store(false, Ordering::SeqCst);
                         st.world.mag_pad.grab_ox = st.world.mag_pad.x - m.0;
                         st.world.mag_pad.grab_oy = st.world.mag_pad.y - m.1;
                         st.world.scrub_algae_at(st.world.mag_pad.x, st.world.mag_pad.y);
