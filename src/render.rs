@@ -30,6 +30,7 @@ pub struct Renderer {
     fg_sand_lip: Vec<[u8; 4]>,
     fg_sand_y0: i32,
     rocks: Vec<CachedRock>, // Pre-scaled & depth-tinted 3D rock formations for 1:1 zero-float blitting
+    cave_ridge: Vec<(f32, f32, f32)>, // Pixel-exact top rock surface (x, y, tangent_angle) for rock-grazing snail!
     buf_dc: HDC,
     buf_bmp: HBITMAP,
     buf_bits: *mut u32,
@@ -55,6 +56,7 @@ impl Renderer {
             fg_sand_lip: Vec::new(),
             fg_sand_y0: 0,
             rocks: Vec::with_capacity(5),
+            cave_ridge: Vec::new(),
             buf_dc: null_mut(),
             buf_bmp: null_mut(),
             buf_bits: null_mut(),
@@ -158,6 +160,45 @@ impl Renderer {
             bake_scaled_sprite(&mut pixels, sp, rw, rh, flip_x, mid_water, clarity, theme_dim);
             self.rocks.push(CachedRock { z, x: rx, y: ry, w: rw, h: rh, pixels });
         }
+
+        // Extract the PIXEL-EXACT top rock silhouette of the Grand Seiryu Arch Cave (`self.rocks[2]`)
+        // so the rock-grazing snail clings directly onto the real stone surface and NEVER floats!
+        self.cave_ridge.clear();
+        if let Some(cave) = self.rocks.get(2) {
+            let cw = cave.w.max(1) as usize;
+            let ch = cave.h.max(1) as usize;
+            let u0 = (cw * 15) / 100;
+            let u1 = (cw * 85) / 100;
+            let mut raw_pts: Vec<(f32, f32)> = Vec::new();
+            for col in u0..=u1.min(cw - 1) {
+                for row in 0..ch {
+                    if cave.pixels[row * cw + col][3] > 180 {
+                        raw_pts.push(((cave.x + col as i32) as f32, (cave.y + row as i32) as f32 + 1.5));
+                        break;
+                    }
+                }
+            }
+            // Smooth Y & compute exact surface tangent slope along the real rock contour
+            let m = raw_pts.len();
+            if m >= 8 {
+                let mut smooth_y = vec![0.0f32; m];
+                for i in 0..m {
+                    let lo = i.saturating_sub(4);
+                    let hi = (i + 4).min(m - 1);
+                    let mut sum = 0.0f32;
+                    for j in lo..=hi { sum += raw_pts[j].1; }
+                    smooth_y[i] = sum / ((hi - lo + 1) as f32);
+                }
+                for i in 0..m {
+                    let i0 = i.saturating_sub(5);
+                    let i1 = (i + 5).min(m - 1);
+                    let dx = (raw_pts[i1].0 - raw_pts[i0].0).max(1.0);
+                    let dy = smooth_y[i1] - smooth_y[i0];
+                    let ang = dy.atan2(dx).clamp(-1.15, 1.15);
+                    self.cave_ridge.push((raw_pts[i].0, smooth_y[i], ang));
+                }
+            }
+        }
     }
 
     pub fn draw_frame(&self, world: &World) {
@@ -210,6 +251,11 @@ impl Renderer {
             for (i, rk) in self.rocks.iter().enumerate() {
                 order.push((rk.z, 1, i));
             }
+            for (i, s) in world.snails.iter().enumerate() {
+                if !s.on_glass {
+                    order.push((0.486, 3, i)); // Right on top of the Grand Seiryu Arch Cave (z=0.48)!
+                }
+            }
             for (i, f) in world.fish.iter().enumerate() {
                 if f.z < 0.72 {
                     order.push((f.z, 2, i));
@@ -227,6 +273,26 @@ impl Renderer {
                         let rk = &self.rocks[idx];
                         blit_cached_rgba(dst, w, h, &rk.pixels, rk.x, rk.y, rk.w, rk.h);
                     }
+                    3 => {
+                        let s = &world.snails[idx];
+                        if !self.cave_ridge.is_empty() {
+                            let max_i = (self.cave_ridge.len() - 1) as f32;
+                            let fi = (s.path_t.clamp(0.0, 1.0) * max_i).clamp(0.0, max_i);
+                            let i0 = (fi.floor() as usize).min(self.cave_ridge.len() - 1);
+                            let i1 = (i0 + 1).min(self.cave_ridge.len() - 1);
+                            let frac = fi - (i0 as f32);
+                            let (x0, y0, a0) = self.cave_ridge[i0];
+                            let (x1, y1, a1) = self.cave_ridge[i1];
+                            let sx = x0 + (x1 - x0) * frac;
+                            let sy = y0 + (y1 - y0) * frac;
+                            let sa = a0 + (a1 - a0) * frac;
+                            draw_snail_sprite(
+                                dst, w, h, &self.decor.snail,
+                                sx, sy, sa, s.dir < 0.0, s.scale * 0.34,
+                                mid_water, 0.86, theme_dim,
+                            );
+                        }
+                    }
                     _ => {
                         let f = &world.fish[idx];
                         let sp = self.sprites.get(f.species);
@@ -235,13 +301,6 @@ impl Renderer {
                         draw_fish_3d(dst, w, h, mesh, sp, f, mid_water, clarity, world.time, &mut scratch);
                     }
                 }
-            }
-        }
-
-        // 5. Rock-grazing snail on the arch/rocks
-        for s in &world.snails {
-            if !s.on_glass {
-                draw_snail_soft(dst, w, h, s, world.time);
             }
         }
 
@@ -276,10 +335,14 @@ impl Renderer {
             }
         }
 
-        // 10. Glass-climbing snail on the very front aquarium glass pane!
+        // 10. Glass-climbing photorealistic snail pressed flush against the left inner glass frame!
         for s in &world.snails {
             if s.on_glass {
-                draw_snail_soft(dst, w, h, s, world.time);
+                draw_snail_sprite(
+                    dst, w, h, &self.decor.snail,
+                    10.5, s.y, std::f32::consts::FRAC_PI_2, s.dir < 0.0, s.scale * 0.36,
+                    mid_water, 0.96, theme_dim,
+                );
             }
         }
 
@@ -769,78 +832,80 @@ fn draw_pellet_soft(dst: &mut [u32], w: i32, h: i32, pel: &FoodPellet) {
     }
 }
 
-/// Draws a cute, detailed aquarium snail (spiral golden-brown shell, soft cream foot, two tiny eyestalks).
-fn draw_snail_soft(dst: &mut [u32], w: i32, h: i32, s: &Snail, time: f32) {
-    let sc = s.scale * 1.15;
-    let rad = (24.0 * sc) as i32;
-    let x0 = ((s.x as i32) - rad).max(0);
-    let x1 = ((s.x as i32) + rad).min(w - 1);
-    let y0 = ((s.y as i32) - rad).max(0);
-    let y1 = ((s.y as i32) + rad).min(h - 1);
+/// Renders our photorealistic macro aquarium snail sprite (`assets/snail.rgba`) with its flat foot
+/// anchored directly at `(ax, ay)` and rotated by `surf_angle` so it clings pixel-perfectly to rocks & glass!
+fn draw_snail_sprite(
+    dst: &mut [u32],
+    w: i32,
+    h: i32,
+    sp: &FishSprite,
+    ax: f32,
+    ay: f32,
+    surf_angle: f32,
+    flip_x: bool,
+    scale: f32,
+    water: (u8, u8, u8),
+    clarity: f32,
+    dim: f32,
+) {
+    let sw = (sp.w - 1) as f32;
+    let sh = (sp.h - 1) as f32;
+    let draw_w = (sp.w as f32) * scale;
+    let draw_h = (sp.h as f32) * scale;
+    let rad = draw_w.hypot(draw_h) * 0.65 + 4.0;
+
+    let x0 = ((ax - rad) as i32).max(0);
+    let x1 = ((ax + rad) as i32).min(w - 1);
+    let y0 = ((ay - rad) as i32).max(0);
+    let y1 = ((ay + rad) as i32).min(h - 1);
     if x0 > x1 || y0 > y1 {
         return;
     }
 
-    let ca = s.angle.cos();
-    let sa_sin = s.angle.sin();
-    let wiggle = (time * 3.5).sin() * 1.3;
+    let ca = surf_angle.cos();
+    let sa_sin = surf_angle.sin();
+    let inv_sc = 1.0 / scale.max(0.05);
+    let foot_v = sh * 0.94; // flat muscular foot sits at bottom edge of sprite!
+    let half_u = sw * 0.5;
+
+    let clarity_i = (clarity.clamp(0.0, 1.0) * 256.0) as u32;
+    let haze_i = 256 - clarity_i;
+    let dim_i = (dim.clamp(0.15, 1.2) * 256.0) as u32;
+    let wr = water.0 as u32;
+    let wg = water.1 as u32;
+    let wb = water.2 as u32;
 
     for py in y0..=y1 {
-        let dy = (py as f32) - s.y;
+        let dy = (py as f32) - ay;
         let row_off = (py as usize) * (w as usize);
         for px in x0..=x1 {
-            let dx = (px as f32) - s.x;
-            // Transform into snail local coords: +lx = forward head, -lx = rear, +ly = belly/foot
-            let lx = (dx * ca + dy * sa_sin) / sc;
-            let ly = (-dx * sa_sin + dy * ca) / sc;
-
-            let mut out: Option<(u32, u32, u32, u32)> = None;
-
-            // 1. Soft cream-amber snail foot & head
-            let foot_d = ((lx - 1.0) / 13.0).powi(2) + ((ly - 3.5) / 4.2).powi(2);
-            if foot_d < 1.0 {
-                let aa = ((1.0 - foot_d) * 5.0).clamp(0.0, 1.0);
-                let shade = (0.78 - (ly - 3.5) * 0.05).clamp(0.55, 1.05);
-                let r = (212.0 * shade).min(255.0) as u32;
-                let g = (188.0 * shade).min(255.0) as u32;
-                let b = (146.0 * shade).min(255.0) as u32;
-                out = Some((r, g, b, (aa * 235.0) as u32));
+            let dx = (px as f32) - ax;
+            // Inverse rotate into sprite local space (anchor at foot center: u = half_u, v = foot_v)
+            let lx = (dx * ca + dy * sa_sin) * inv_sc;
+            let ly = (-dx * sa_sin + dy * ca) * inv_sc;
+            let mut u = half_u + lx;
+            if flip_x {
+                u = sw - u;
             }
-
-            // 2. Two tiny wiggly eyestalk antennae extending from the head
-            for side in [-1.0f32, 1.0f32] {
-                let ax = lx - 11.0;
-                let ay = ly - (1.8 + side * 1.4 - (ax.max(0.0) * 0.25) + wiggle * 0.12 * side);
-                if ax >= 0.0 && ax <= 6.2 && ay.abs() < 1.15 {
-                    let aa = (1.15 - ay.abs()).clamp(0.0, 1.0);
-                    out = Some((198, 174, 134, (aa * 210.0) as u32));
-                }
+            let v = foot_v + ly;
+            if u < 0.0 || u > sw || v < 0.0 || v > sh {
+                continue;
             }
-
-            // 3. Spiral patterned Nerite / Mystery snail shell sitting on back!
-            let sx = (lx + 2.2) / 9.2;
-            let sy = (ly + 3.2) / 8.2;
-            let sd = (sx * sx + sy * sy).sqrt();
-            if sd < 1.0 {
-                let aa = ((1.0 - sd) * 7.0).clamp(0.0, 1.0);
-                let ang = sy.atan2(sx);
-                // Spiral tiger stripes + warm sunlit dome lighting
-                let spiral = ((sd * 14.0 - ang * 2.0).sin() * 0.5 + 0.5).powi(2);
-                let light = (0.55 - sy * 0.42 - sx * 0.22).clamp(0.22, 1.15);
-                let base_r = 148.0 + spiral * 68.0;
-                let base_g = 96.0 + spiral * 62.0;
-                let base_b = 46.0 + spiral * 32.0;
-                let spec = (1.0 - ((sx + 0.32).hypot(sy + 0.35) / 0.38)).clamp(0.0, 1.0).powi(2) * 75.0;
-                let r = (base_r * light + spec).clamp(0.0, 255.0) as u32;
-                let g = (base_g * light + spec).clamp(0.0, 255.0) as u32;
-                let b = (base_b * light + spec).clamp(0.0, 255.0) as u32;
-                out = Some((r, g, b, (aa * 252.0) as u32));
+            let p = sample_bilinear(sp, u, v);
+            let sa = p[3];
+            if sa < 10 {
+                continue;
             }
-
-            if let Some((sr, sg, sb, sa)) = out {
-                let idx = row_off + (px as usize);
-                dst[idx] = alpha_blend_px(dst[idx], sr, sg, sb, sa);
+            let mut sr = (p[0] * dim_i) >> 8;
+            let mut sg = (p[1] * dim_i) >> 8;
+            let mut sb = (p[2] * dim_i) >> 8;
+            if haze_i > 0 {
+                sr = (sr * clarity_i + wr * haze_i) >> 8;
+                sg = (sg * clarity_i + wg * haze_i) >> 8;
+                sb = (sb * clarity_i + wb * haze_i) >> 8;
             }
+            let idx = row_off + (px as usize);
+            dst[idx] = alpha_blend_px(dst[idx], sr.min(255), sg.min(255), sb.min(255), sa);
         }
     }
 }

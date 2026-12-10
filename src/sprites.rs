@@ -31,12 +31,14 @@ const RAW_LEAF: &[u8] = include_bytes!("../assets/leaf.rgba");
 const RAW_CAVE: &[u8] = include_bytes!("../assets/cave.rgba");
 const RAW_CORAL_ROCK: &[u8] = include_bytes!("../assets/coral_rock.rgba");
 const RAW_SAND_FLOOR: &[u8] = include_bytes!("../assets/sand_floor.rgba");
+const RAW_SNAIL: &[u8] = include_bytes!("../assets/snail.rgba");
 
 pub struct DecorBank {
     pub leaf: FishSprite,
     pub cave: FishSprite,
     pub coral_rock: FishSprite,
     pub sand_floor: FishSprite,
+    pub snail: FishSprite,
 }
 
 impl DecorBank {
@@ -46,6 +48,7 @@ impl DecorBank {
             cave: decode_sprite(RAW_CAVE),
             coral_rock: decode_sprite(RAW_CORAL_ROCK),
             sand_floor: decode_sprite(RAW_SAND_FLOOR),
+            snail: decode_sprite(RAW_SNAIL),
         }
     }
 }

@@ -2019,7 +2019,9 @@ impl World {
         }
         self.bubbles.retain(|b| b.r > 0.1);
 
-        // Update climbing aquarium snails (Snail #1 on front glass, Snail #2 on floor rocks!)
+        // Update climbing aquarium snails:
+        // Snail #1 clings flush to the left inner aquarium glass rim;
+        // Snail #2 glides along `path_t` (0.05..0.95) mapped pixel-for-pixel to the Grand Seiryu Arch Cave ridge in render.rs!
         for s in &mut self.snails {
             if s.pause_timer > 0.0 {
                 s.pause_timer -= dt;
@@ -2027,48 +2029,27 @@ impl World {
             }
             s.path_t += s.dir * s.speed * dt;
             if s.on_glass {
-                // Climbs smoothly up & down the left glass panel (0.14..0.84 of tank height)
-                if s.path_t <= 0.05 {
-                    s.path_t = 0.05;
+                if s.path_t <= 0.04 {
+                    s.path_t = 0.04;
                     s.dir = 1.0;
                     s.pause_timer = 4.0;
-                } else if s.path_t >= 0.95 {
-                    s.path_t = 0.95;
+                } else if s.path_t >= 0.96 {
+                    s.path_t = 0.96;
                     s.dir = -1.0;
                     s.pause_timer = 3.5;
                 }
-                let prev_x = s.x;
-                let prev_y = s.y;
-                s.x = w * (0.022 + 0.012 * (s.path_t * 5.0).sin().abs());
+                s.x = 11.0; // flush against the left inner aquarium glass frame!
                 s.y = h * (0.16 + s.path_t * 0.68);
-                let dx = s.x - prev_x;
-                let dy = s.y - prev_y;
-                if dx * dx + dy * dy > 1e-4 {
-                    s.angle = dy.atan2(dx);
-                }
+                s.angle = PI * 0.5; // foot pressed against left glass wall; flip_x handles up/down!
             } else {
-                // Slowly grazes across the rock cave arch & floor boulders (x: 20%..44%)
-                if s.path_t <= 0.05 {
-                    s.path_t = 0.05;
+                if s.path_t <= 0.06 {
+                    s.path_t = 0.06;
                     s.dir = 1.0;
                     s.pause_timer = 5.0;
-                } else if s.path_t >= 0.95 {
-                    s.path_t = 0.95;
+                } else if s.path_t >= 0.94 {
+                    s.path_t = 0.94;
                     s.dir = -1.0;
                     s.pause_timer = 4.5;
-                }
-                let prev_x = s.x;
-                let prev_y = s.y;
-                let nx = 0.21 + s.path_t * 0.20;
-                // Follow top contour of the rock cave arch!
-                let arch = (-((nx - 0.29) / 0.072).powi(2)).exp() * 0.095;
-                let pebble = (-((nx - 0.38) / 0.045).powi(2)).exp() * 0.030;
-                s.x = w * nx;
-                s.y = h * (0.885 - arch - pebble);
-                let dx = s.x - prev_x;
-                let dy = s.y - prev_y;
-                if dx * dx + dy * dy > 1e-4 {
-                    s.angle = dy.atan2(dx);
                 }
             }
         }

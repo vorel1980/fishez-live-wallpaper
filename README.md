@@ -22,7 +22,7 @@ A standalone, **zero-dependency** native Win32 + DXGI 3D aquarium live wallpaper
   - **Mouse Interaction**, **Auto-Pause When Covered**, and **Start with Windows**
 
 ## Quick Start
-1. Build or download `fishez.exe` and double-click it to launch behind your Windows 11 desktop icons.
+1. Download the standalone Windows 11 binary directly: **[fishez.exe](https://github.com/vorel1980/fishez-live-wallpaper/raw/main/fishez.exe)** (`~2.6 MB`, no installer or runtime needed) and double-click it to launch behind your desktop icons.
 2. Left-click the desktop to feed the fish, or grab and drag the magnetic cleaner on the upper-right glass to scrub algae.
 3. Right-click the orange fish icon in the system tray to customize display mode, theme, fish count, FPS, or autostart.
 
